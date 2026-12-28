@@ -12,7 +12,7 @@ import {
   doc,
   getDoc,
   getDocFromServer,
-  getDocs,
+  getDocsFromServer,
   initializeFirestore,
   limit,
   onSnapshot,
@@ -28,7 +28,7 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { TimeEntry, WorkSettings } from '../types/work';
-import { isValidDateKey, sanitizeNote, sanitizeSettings } from '../utils/timeCalc';
+import { isValidDateKey, isValidTimeString, sanitizeNote, sanitizeSettings } from '../utils/timeCalc';
 
 const app = initializeApp(firebaseConfig);
 
@@ -109,21 +109,6 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-export function formatFirestoreErrorMessage(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error ?? '');
-  const lower = raw.toLowerCase();
-  if (lower.includes('quota exceeded') || lower.includes('resource-exhausted')) {
-    return 'Limite diário gratuito do banco de dados atingido. A cota reinicia à meia-noite (Horário do Pacífico).';
-  }
-  if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
-    return 'Sem permissão para salvar na nuvem. Verifique se entrou com uma conta Google verificada.';
-  }
-  if (lower.includes('unavailable') || lower.includes('offline')) {
-    return 'Sem conexão estável com a nuvem agora. Os registros serão enviados assim que conectar.';
-  }
-  return 'Falha ao sincronizar com a nuvem. Os registros estão salvos neste dispositivo.';
-}
-
 function getFirestoreErrorCode(error: unknown): string {
   if (typeof error === 'object' && error !== null && 'code' in error) {
     return String((error as { code?: unknown }).code ?? '');
@@ -131,15 +116,39 @@ function getFirestoreErrorCode(error: unknown): string {
   return '';
 }
 
+export function formatFirestoreErrorMessage(error: unknown): string {
+  const code = getFirestoreErrorCode(error);
+  const raw = error instanceof Error ? error.message : String(error ?? '');
+  const lower = raw.toLowerCase();
+  const suffix = code ? ` (${code})` : '';
+
+  if (lower.includes('quota exceeded') || lower.includes('resource-exhausted')) {
+    return `Limite diário gratuito do banco de dados atingido${suffix}. A cota reinicia à meia-noite (Horário do Pacífico).`;
+  }
+  if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
+    return `Sem permissão para sincronizar com a nuvem${suffix}. Verifique se entrou com uma conta Google verificada.`;
+  }
+  if (lower.includes('unavailable') || lower.includes('offline')) {
+    return `Sem conexão estável com a nuvem agora${suffix}. Os registros serão enviados assim que conectar.`;
+  }
+  return `Falha ao sincronizar com a nuvem${suffix}. Os registros estão salvos neste dispositivo.`;
+}
+
+function normalizeTimeOrNull(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return isValidTimeString(trimmed) ? trimmed : null;
+}
+
 function parseEntryDoc(uid: string, docId: string, data: DocumentData): TimeEntry | null {
   const dateKey = typeof data.date === 'string' ? data.date : docId;
   if (!isValidDateKey(dateKey)) return null;
   return {
     date: dateKey,
-    clockIn: typeof data.clockIn === 'string' ? data.clockIn : null,
-    lunchStart: typeof data.lunchStart === 'string' ? data.lunchStart : null,
-    lunchEnd: typeof data.lunchEnd === 'string' ? data.lunchEnd : null,
-    clockOut: typeof data.clockOut === 'string' ? data.clockOut : null,
+    clockIn: normalizeTimeOrNull(data.clockIn),
+    lunchStart: normalizeTimeOrNull(data.lunchStart),
+    lunchEnd: normalizeTimeOrNull(data.lunchEnd),
+    clockOut: normalizeTimeOrNull(data.clockOut),
     note: typeof data.note === 'string' ? sanitizeNote(data.note) : '',
     updatedAtMs:
       data.updatedAt && typeof data.updatedAt.toMillis === 'function'
@@ -182,8 +191,11 @@ export function subscribeUserEntries(
     where('ownerId', '==', uid),
     limit(400)
   );
+  // includeMetadataChanges guarantees we always receive the authoritative
+  // fromCache: false snapshot even when local cache and server are both empty.
   return onSnapshot(
     q,
+    { includeMetadataChanges: true },
     (snapshot) => {
       const map: Record<string, TimeEntry> = {};
       snapshot.forEach((docSnap) => {
@@ -208,6 +220,7 @@ export function subscribeUserSettings(
   const docPath = `users/${uid}/settings/profile`;
   return onSnapshot(
     doc(db, 'users', uid, 'settings', 'profile'),
+    { includeMetadataChanges: true },
     (snap) => {
       if (!snap.exists()) {
         onData(null, snap.metadata.fromCache);
@@ -242,7 +255,7 @@ export async function fetchUserEntries(uid: string): Promise<Record<string, Time
       where('ownerId', '==', uid),
       limit(400)
     );
-    const snapshot = await getDocs(q);
+    const snapshot = await getDocsFromServer(q);
     const map: Record<string, TimeEntry> = {};
     snapshot.forEach((docSnap) => {
       const parsed = parseEntryDoc(uid, docSnap.id, docSnap.data());
@@ -262,14 +275,17 @@ export async function upsertRemoteEntry(
   if (!isValidDateKey(entry.date)) return;
   const docPath = `users/${uid}/entries/${entry.date}`;
   const ref = doc(db, 'users', uid, 'entries', entry.date);
-  const note = sanitizeNote(entry.note);
+  const note = sanitizeNote(typeof entry.note === 'string' ? entry.note : '');
+  const cleanTimes = {
+    clockIn: normalizeTimeOrNull(entry.clockIn),
+    lunchStart: normalizeTimeOrNull(entry.lunchStart),
+    lunchEnd: normalizeTimeOrNull(entry.lunchEnd),
+    clockOut: normalizeTimeOrNull(entry.clockOut),
+  };
 
   const doUpdate = () =>
     updateDoc(ref, {
-      clockIn: entry.clockIn ?? null,
-      lunchStart: entry.lunchStart ?? null,
-      lunchEnd: entry.lunchEnd ?? null,
-      clockOut: entry.clockOut ?? null,
+      ...cleanTimes,
       note,
       updatedAt: serverTimestamp(),
     });
@@ -278,10 +294,7 @@ export async function upsertRemoteEntry(
     setDoc(ref, {
       ownerId: uid,
       date: entry.date,
-      clockIn: entry.clockIn ?? null,
-      lunchStart: entry.lunchStart ?? null,
-      lunchEnd: entry.lunchEnd ?? null,
-      clockOut: entry.clockOut ?? null,
+      ...cleanTimes,
       note,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -336,7 +349,7 @@ export async function deleteRemoteEntry(uid: string, dateKey: string): Promise<v
 export async function fetchUserSettings(uid: string): Promise<RemoteSettingsSnapshot | null> {
   const docPath = `users/${uid}/settings/profile`;
   try {
-    const snap = await getDoc(doc(db, 'users', uid, 'settings', 'profile'));
+    const snap = await getDocFromServer(doc(db, 'users', uid, 'settings', 'profile'));
     if (!snap.exists()) return null;
     const data = snap.data();
     return {

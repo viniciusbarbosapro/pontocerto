@@ -130,6 +130,7 @@ export default function App() {
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState(false);
   const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
+  const [cloudEntryCount, setCloudEntryCount] = useState<number | null>(null);
 
   const [editorState, setEditorState] = useState<{
     entry: TimeEntry;
@@ -220,6 +221,11 @@ export default function App() {
     [entries, selectedMonth, settings]
   );
 
+  const localEntryCount = useMemo(
+    () => Object.keys(entries).length,
+    [entries]
+  );
+
   const pendingCount = useMemo(
     () =>
       Object.values(entries).filter((item) => item.pendingSync).length +
@@ -246,33 +252,40 @@ export default function App() {
 
       for (const item of toPush) uploadingDatesRef.current.add(item.date);
       setSyncing(true);
+      let uploaded = 0;
+      let firstError: unknown = null;
       try {
-        let uploaded = 0;
         for (const item of toPush) {
-          await upsertRemoteEntry(uid, item, knownRemoteDatesRef.current.has(item.date));
-          knownRemoteDatesRef.current.add(item.date);
-          uploaded += 1;
-          setEntries((prev) => {
-            const current = prev[item.date];
-            if (!current || current.updatedAtMs !== item.updatedAtMs) return prev;
-            return {
-              ...prev,
-              [item.date]: {
-                ...current,
-                pendingSync: false,
-                syncedToUid: uid,
-              },
-            };
-          });
+          try {
+            await upsertRemoteEntry(uid, item, knownRemoteDatesRef.current.has(item.date));
+            knownRemoteDatesRef.current.add(item.date);
+            setCloudEntryCount(knownRemoteDatesRef.current.size);
+            uploaded += 1;
+            setEntries((prev) => {
+              const current = prev[item.date];
+              if (!current || current.updatedAtMs !== item.updatedAtMs) return prev;
+              return {
+                ...prev,
+                [item.date]: {
+                  ...current,
+                  pendingSync: false,
+                  syncedToUid: uid,
+                },
+              };
+            });
+          } catch (entryErr) {
+            console.error(`Failed to push entry ${item.date}:`, entryErr);
+            if (!firstError) firstError = entryErr;
+          }
         }
-        setSyncError(false);
-        setSyncErrorMessage(null);
+        if (firstError) {
+          setSyncError(true);
+          setSyncErrorMessage(formatFirestoreErrorMessage(firstError));
+        } else {
+          setSyncError(false);
+          setSyncErrorMessage(null);
+        }
         return uploaded;
-      } catch (err) {
-        console.error('Failed to push entries:', err);
-        setSyncError(true);
-        setSyncErrorMessage(formatFirestoreErrorMessage(err));
-        return 0;
       } finally {
         for (const item of toPush) uploadingDatesRef.current.delete(item.date);
         setSyncing(false);
@@ -312,6 +325,7 @@ export default function App() {
     (uid: string, remoteMap: Record<string, TimeEntry>, fromCache: boolean) => {
       if (!fromCache) {
         knownRemoteDatesRef.current = new Set(Object.keys(remoteMap));
+        setCloudEntryCount(knownRemoteDatesRef.current.size);
       } else {
         for (const k of Object.keys(remoteMap)) knownRemoteDatesRef.current.add(k);
       }
@@ -391,6 +405,7 @@ export default function App() {
         // 1. Pull authoritative remote entries and detect missing/newer local entries
         const remoteMap = await fetchUserEntries(uid);
         knownRemoteDatesRef.current = new Set(Object.keys(remoteMap));
+        setCloudEntryCount(knownRemoteDatesRef.current.size);
 
         const localMap = entriesRef.current;
         const toUpload: TimeEntry[] = [];
@@ -413,12 +428,24 @@ export default function App() {
           }
         }
 
+        let uploadedCount = 0;
+        let firstUploadError: unknown = null;
         for (const item of toUpload) {
-          await upsertRemoteEntry(uid, item, knownRemoteDatesRef.current.has(item.date));
-          knownRemoteDatesRef.current.add(item.date);
-          merged[item.date] = { ...item, pendingSync: false, syncedToUid: uid };
+          try {
+            await upsertRemoteEntry(uid, item, knownRemoteDatesRef.current.has(item.date));
+            knownRemoteDatesRef.current.add(item.date);
+            merged[item.date] = { ...item, pendingSync: false, syncedToUid: uid };
+            uploadedCount += 1;
+          } catch (entryErr) {
+            console.error(`Sync push failed for ${item.date}:`, entryErr);
+            if (!firstUploadError) firstUploadError = entryErr;
+          }
         }
+        setCloudEntryCount(knownRemoteDatesRef.current.size);
         setEntries(merged);
+        if (firstUploadError) {
+          throw firstUploadError;
+        }
 
         // 2. Sync settings bi-directionally
         const remoteSettingsSnap = await fetchUserSettings(uid);
@@ -446,9 +473,9 @@ export default function App() {
 
         if (!quiet) {
           showToast(
-            toUpload.length > 0
-              ? `${toUpload.length} registro(s) sincronizado(s) com a nuvem.`
-              : 'Dados sincronizados com a nuvem.'
+            uploadedCount > 0
+              ? `${uploadedCount} registro(s) sincronizado(s) com a nuvem.`
+              : `Sincronizado (${knownRemoteDatesRef.current.size} na nuvem).`
           );
         }
       } catch (err) {
@@ -470,6 +497,7 @@ export default function App() {
     if (!authReady || !user) {
       knownRemoteDatesRef.current = new Set();
       remoteSettingsExistsRef.current = false;
+      setCloudEntryCount(null);
       return;
     }
 
@@ -755,6 +783,7 @@ export default function App() {
       if (user && navigator.onLine) {
         try {
           await deleteRemoteEntry(user.uid, dateKey);
+          setCloudEntryCount(knownRemoteDatesRef.current.size);
           setSyncError(false);
           setSyncErrorMessage(null);
         } catch (err) {
@@ -1044,6 +1073,8 @@ export default function App() {
               syncStatus={syncStatus}
               syncErrorMessage={syncErrorMessage}
               pendingCount={pendingCount}
+              localEntryCount={localEntryCount}
+              cloudEntryCount={cloudEntryCount}
               notificationPermission={notificationPermission}
               onUpdateSettings={handleUpdateSettings}
               onTestAlarm={() => void handleTestAlarm()}

@@ -30,6 +30,8 @@ interface SettingsViewProps {
   syncStatus: SyncStatus;
   syncErrorMessage: string | null;
   pendingCount: number;
+  localEntryCount: number;
+  cloudEntryCount: number | null;
   notificationPermission: NotificationPermission | 'unsupported';
   onUpdateSettings: (patch: Partial<WorkSettings>) => void;
   onTestAlarm: () => void;
@@ -56,6 +58,8 @@ export function SettingsView({
   syncStatus,
   syncErrorMessage,
   pendingCount,
+  localEntryCount,
+  cloudEntryCount,
   notificationPermission,
   onUpdateSettings,
   onTestAlarm,
@@ -360,6 +364,9 @@ export function SettingsView({
                           : syncStatus === 'error'
                             ? 'Falha na sincronização'
                             : 'Sincronizado'}
+                  </p>
+                  <p className="text-xs text-[#475467] font-mono tabular-nums">
+                    {localEntryCount} no aparelho · {cloudEntryCount === null ? '—' : cloudEntryCount} na nuvem
                   </p>
                 </>
               ) : (
