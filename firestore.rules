@@ -1,0 +1,205 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Global Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isDateKey(id) {
+      return id is string && id.size() == 10 && id.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isTimeOrNull(val) {
+      return val == null || (val is string && val.size() == 5 && val.matches('^([01]\\d|2[0-3]):[0-5]\\d$'));
+    }
+
+    function isTimeString(val) {
+      return val is string && val.size() == 5 && val.matches('^([01]\\d|2[0-3]):[0-5]\\d$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidTimeEntry(data, userId, dateKey) {
+      return data.keys().hasAll(['ownerId', 'date', 'clockIn', 'lunchStart', 'lunchEnd', 'clockOut', 'note', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'date', 'clockIn', 'lunchStart', 'lunchEnd', 'clockOut', 'note', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && isDateKey(data.date)
+        && data.date == dateKey
+        && isTimeOrNull(data.clockIn)
+        && isTimeOrNull(data.lunchStart)
+        && isTimeOrNull(data.lunchEnd)
+        && isTimeOrNull(data.clockOut)
+        && data.note is string
+        && data.note.size() <= 240
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkSettings(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'employeeName',
+          'companyName',
+          'roleTitle',
+          'standardStart',
+          'standardLunchStart',
+          'standardLunchMinutes',
+          'standardEnd',
+          'earlyArrivalAddsToLunch',
+          'lunchAlarmEnabled',
+          'returnAlarmEnabled',
+          'clockOutAlarmEnabled',
+          'alarmTone',
+          'alarmVolume',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'employeeName',
+          'companyName',
+          'roleTitle',
+          'standardStart',
+          'standardLunchStart',
+          'standardLunchMinutes',
+          'standardEnd',
+          'earlyArrivalAddsToLunch',
+          'lunchAlarmEnabled',
+          'returnAlarmEnabled',
+          'clockOutAlarmEnabled',
+          'alarmTone',
+          'alarmVolume',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.employeeName is string && data.employeeName.size() <= 100
+        && data.companyName is string && data.companyName.size() <= 100
+        && data.roleTitle is string && data.roleTitle.size() <= 80
+        && isTimeString(data.standardStart)
+        && isTimeString(data.standardLunchStart)
+        && data.standardLunchMinutes is int
+        && data.standardLunchMinutes >= 15
+        && data.standardLunchMinutes <= 240
+        && isTimeString(data.standardEnd)
+        && data.earlyArrivalAddsToLunch is bool
+        && data.lunchAlarmEnabled is bool
+        && data.returnAlarmEnabled is bool
+        && data.clockOutAlarmEnabled is bool
+        && data.alarmTone in ['alarm', 'bell', 'beep', 'chime']
+        && (data.alarmVolume is number)
+        && data.alarmVolume >= 0.1
+        && data.alarmVolume <= 1.0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- User-Scoped Time Entries ---
+    match /users/{userId}/entries/{dateKey} {
+      allow get: if isValidId(userId) && isDateKey(dateKey) && isOwner(userId);
+      allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isDateKey(dateKey)
+        && isOwner(userId)
+        && isValidTimeEntry(incoming(), userId, dateKey)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isDateKey(dateKey)
+        && isOwner(userId)
+        && isValidTimeEntry(incoming(), userId, dateKey)
+        && incoming().ownerId == existing().ownerId
+        && incoming().date == existing().date
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['clockIn', 'lunchStart', 'lunchEnd', 'clockOut', 'note', 'updatedAt']);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(userId)
+        && isDateKey(dateKey)
+        && isOwner(userId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // --- User-Scoped Work Settings ---
+    match /users/{userId}/settings/{settingId} {
+      allow get: if isValidId(userId) && settingId == 'profile' && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && settingId == 'profile'
+        && isOwner(userId)
+        && isValidWorkSettings(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && settingId == 'profile'
+        && isOwner(userId)
+        && isValidWorkSettings(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'employeeName',
+          'companyName',
+          'roleTitle',
+          'standardStart',
+          'standardLunchStart',
+          'standardLunchMinutes',
+          'standardEnd',
+          'earlyArrivalAddsToLunch',
+          'lunchAlarmEnabled',
+          'returnAlarmEnabled',
+          'clockOutAlarmEnabled',
+          'alarmTone',
+          'alarmVolume',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+  }
+}

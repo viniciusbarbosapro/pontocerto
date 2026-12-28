@@ -1,0 +1,179 @@
+{
+  "entities": {
+    "TimeEntry": {
+      "title": "TimeEntry",
+      "description": "Registro diário de ponto eletrônico pessoal contendo os quatro horários da jornada e observação.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID do usuário proprietário autenticado."
+        },
+        "date": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Data do registro no formato AAAA-MM-DD."
+        },
+        "clockIn": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$",
+          "description": "Horário de chegada no formato HH:MM (ou null)."
+        },
+        "lunchStart": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$",
+          "description": "Horário de saída para o almoço no formato HH:MM (ou null)."
+        },
+        "lunchEnd": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$",
+          "description": "Horário de retorno do almoço no formato HH:MM (ou null)."
+        },
+        "clockOut": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$",
+          "description": "Horário de saída do expediente no formato HH:MM (ou null)."
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Observação opcional do dia."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp do servidor na criação."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp do servidor na última atualização."
+        }
+      },
+      "required": ["ownerId", "date", "note", "createdAt", "updatedAt"]
+    },
+    "WorkSettings": {
+      "title": "WorkSettings",
+      "description": "Configurações de jornada, regra de compensação de almoço, alertas sonoros e dados para o relatório PDF.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID do usuário proprietário autenticado."
+        },
+        "employeeName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Nome do colaborador exibido no PDF."
+        },
+        "companyName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Nome da empresa ou setor exibido no PDF."
+        },
+        "roleTitle": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Cargo exibido no relatório mensal."
+        },
+        "standardStart": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$",
+          "description": "Horário padrão de entrada."
+        },
+        "standardLunchStart": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$",
+          "description": "Horário padrão de ida ao almoço."
+        },
+        "standardLunchMinutes": {
+          "type": "integer",
+          "description": "Duração padrão do almoço em minutos (15 a 240)."
+        },
+        "standardEnd": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$",
+          "description": "Horário padrão de saída."
+        },
+        "earlyArrivalAddsToLunch": {
+          "type": "boolean",
+          "description": "Se verdadeiro, chegada antecipada soma minutos extras ao almoço do dia."
+        },
+        "lunchAlarmEnabled": {
+          "type": "boolean",
+          "description": "Alerta sonoro no horário padrão de almoço (12:00)."
+        },
+        "returnAlarmEnabled": {
+          "type": "boolean",
+          "description": "Alerta sonoro para retorno do almoço."
+        },
+        "clockOutAlarmEnabled": {
+          "type": "boolean",
+          "description": "Alerta sonoro no horário de saída."
+        },
+        "alarmTone": {
+          "type": "string",
+          "enum": ["alarm", "bell", "beep", "chime"],
+          "description": "Tipo de som para os alertas."
+        },
+        "alarmVolume": {
+          "type": "number",
+          "description": "Volume do alerta de 0.1 a 1.0."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp do servidor na criação."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp do servidor na última atualização."
+        }
+      },
+      "required": [
+        "ownerId",
+        "employeeName",
+        "companyName",
+        "roleTitle",
+        "standardStart",
+        "standardLunchStart",
+        "standardLunchMinutes",
+        "standardEnd",
+        "earlyArrivalAddsToLunch",
+        "lunchAlarmEnabled",
+        "returnAlarmEnabled",
+        "clockOutAlarmEnabled",
+        "alarmTone",
+        "alarmVolume",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/entries/{dateKey}": {
+      "schema": { "$ref": "#/entities/TimeEntry" },
+      "description": "Registros diários de ponto privados do usuário autenticado."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/WorkSettings" },
+      "description": "Configurações pessoais de jornada e alarmes (documento 'profile')."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "PontoCerto",
+  "description": "Sistema de registro de ponto offline-first com botão de um toque, compensação automática de chegada antecipada no almoço, alerta sonoro às 12h, horas extras, sincronização em nuvem e relatórios mensais em PDF.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
