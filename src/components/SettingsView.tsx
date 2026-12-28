@@ -26,7 +26,9 @@ interface SettingsViewProps {
   settings: WorkSettings;
   user: User | null;
   authBusy: boolean;
+  authError: string | null;
   syncStatus: SyncStatus;
+  syncErrorMessage: string | null;
   pendingCount: number;
   notificationPermission: NotificationPermission | 'unsupported';
   onUpdateSettings: (patch: Partial<WorkSettings>) => void;
@@ -50,7 +52,9 @@ export function SettingsView({
   settings,
   user,
   authBusy,
+  authError,
   syncStatus,
+  syncErrorMessage,
   pendingCount,
   notificationPermission,
   onUpdateSettings,
@@ -333,76 +337,96 @@ export function SettingsView({
             Sincronização na nuvem e modo offline
           </h2>
           <p className="mt-1 text-sm text-[#475467]">
-            Os registros funcionam sempre offline neste aparelho e sincronizam automaticamente quando você está conectado com sua conta Google.
+            Conectado com sua conta Google, cada registro e ajuste é salvo e atualizado automaticamente em tempo real no computador, no aplicativo instalado e no celular — e continua funcionando offline.
           </p>
         </div>
 
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-5 border-b border-[#E4E7EC]">
-          <div className="space-y-0.5 min-w-0">
-            {user ? (
-              <>
-                <p className="text-sm font-medium text-[#111827] truncate">
-                  Conectado como {user.displayName || user.email}
-                </p>
-                <p className="text-xs text-[#475467] truncate">
-                  {user.email} ·{' '}
-                  {syncStatus === 'offline'
-                    ? 'Offline'
-                    : syncStatus === 'syncing'
-                      ? 'Sincronizando...'
-                      : syncStatus === 'pending'
-                        ? `${pendingCount} pendente(s)`
-                        : syncStatus === 'error'
-                          ? 'Falha na sincronização'
-                          : 'Sincronizado'}
-                </p>
-              </>
-            ) : (
-              <>
-                <p className="text-sm font-medium text-[#111827]">
-                  Armazenamento local ativo
-                </p>
-                <p className="text-xs text-[#475467]">
-                  Entre com Google para sincronizar seus registros entre celular e computador.
-                </p>
-              </>
-            )}
+        <div className="pb-5 border-b border-[#E4E7EC] space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div className="space-y-0.5 min-w-0">
+              {user ? (
+                <>
+                  <p className="text-sm font-medium text-[#111827] truncate">
+                    Conectado como {user.displayName || user.email}
+                  </p>
+                  <p className="text-xs text-[#475467] truncate">
+                    {user.email} ·{' '}
+                    {syncStatus === 'offline'
+                      ? 'Offline'
+                      : syncStatus === 'syncing'
+                        ? 'Sincronizando...'
+                        : syncStatus === 'pending'
+                          ? `${pendingCount} pendente(s)`
+                          : syncStatus === 'error'
+                            ? 'Falha na sincronização'
+                            : 'Sincronizado'}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="text-sm font-medium text-[#111827]">
+                    Armazenamento local ativo
+                  </p>
+                  <p className="text-xs text-[#475467]">
+                    Entre com Google para sincronizar seus registros entre celular e computador.
+                  </p>
+                </>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {user ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={onManualSync}
+                    disabled={syncStatus === 'offline' || syncStatus === 'syncing'}
+                    className="inline-flex items-center gap-1.5 min-h-[40px] rounded-lg border border-[#D0D5DD] bg-white px-3.5 py-2 text-sm font-medium text-[#111827] hover:bg-[#F9FAFB] disabled:opacity-50 transition-colors whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-4 h-4 shrink-0 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
+                    Sincronizar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onSignOut}
+                    disabled={authBusy}
+                    className="inline-flex items-center gap-1.5 min-h-[40px] rounded-lg border border-[#D0D5DD] bg-white px-3.5 py-2 text-sm font-medium text-[#475467] hover:text-[#111827] hover:bg-[#F9FAFB] transition-colors whitespace-nowrap"
+                  >
+                    <LogOut className="w-4 h-4 shrink-0" />
+                    Sair
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onSignIn}
+                  disabled={authBusy}
+                  className="inline-flex items-center gap-2 min-h-[44px] rounded-lg bg-[#0F5156] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#0B3E42] disabled:opacity-60 transition-colors whitespace-nowrap"
+                >
+                  <Cloud className="w-4 h-4 shrink-0" />
+                  {authBusy ? 'Conectando...' : 'Entrar com Google'}
+                </button>
+              )}
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {user ? (
-              <>
-                <button
-                  type="button"
-                  onClick={onManualSync}
-                  disabled={syncStatus === 'offline' || syncStatus === 'syncing'}
-                  className="inline-flex items-center gap-1.5 min-h-[40px] rounded-lg border border-[#D0D5DD] bg-white px-3.5 py-2 text-sm font-medium text-[#111827] hover:bg-[#F9FAFB] disabled:opacity-50 transition-colors whitespace-nowrap"
-                >
-                  <RefreshCw className={`w-4 h-4 shrink-0 ${syncStatus === 'syncing' ? 'animate-spin' : ''}`} />
-                  Sincronizar
-                </button>
-                <button
-                  type="button"
-                  onClick={onSignOut}
-                  disabled={authBusy}
-                  className="inline-flex items-center gap-1.5 min-h-[40px] rounded-lg border border-[#D0D5DD] bg-white px-3.5 py-2 text-sm font-medium text-[#475467] hover:text-[#111827] hover:bg-[#F9FAFB] transition-colors whitespace-nowrap"
-                >
-                  <LogOut className="w-4 h-4 shrink-0" />
-                  Sair
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                onClick={onSignIn}
-                disabled={authBusy}
-                className="inline-flex items-center gap-2 min-h-[44px] rounded-lg bg-[#0F5156] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#0B3E42] disabled:opacity-60 transition-colors whitespace-nowrap"
-              >
-                <Cloud className="w-4 h-4 shrink-0" />
-                {authBusy ? 'Conectando...' : 'Entrar com Google'}
-              </button>
-            )}
-          </div>
+          {authError && !user && (
+            <p
+              role="alert"
+              className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs sm:text-sm text-[#B91C1C]"
+            >
+              {authError}
+            </p>
+          )}
+
+          {user && syncStatus === 'error' && syncErrorMessage && (
+            <p
+              role="alert"
+              className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-xs sm:text-sm text-[#B91C1C]"
+            >
+              {syncErrorMessage}
+            </p>
+          )}
         </div>
 
         <div className="space-y-3">

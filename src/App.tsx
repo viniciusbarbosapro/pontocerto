@@ -21,8 +21,11 @@ import {
   deleteRemoteEntry,
   fetchUserEntries,
   fetchUserSettings,
+  formatFirestoreErrorMessage,
   signInWithGoogle,
   signOutUser,
+  subscribeUserEntries,
+  subscribeUserSettings,
   testConnection,
   upsertRemoteEntry,
   upsertRemoteSettings,
@@ -46,11 +49,15 @@ import {
   hasAlarmFired,
   loadLocalEntries,
   loadLocalSettings,
+  loadSettingsOwnerUid,
   loadSettingsPendingFlag,
+  loadSettingsUpdatedAtMs,
   markAlarmFired,
   saveLocalEntries,
   saveLocalSettings,
+  saveSettingsOwnerUid,
   saveSettingsPendingFlag,
+  saveSettingsUpdatedAtMs,
 } from './utils/storage';
 import {
   PUNCH_LABELS,
@@ -74,6 +81,36 @@ const NAV_ITEMS: Array<{ id: AppView; label: string; icon: typeof Clock }> = [
   { id: 'settings', label: 'Ajustes', icon: Settings },
 ];
 
+function formatGoogleAuthError(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+  const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+
+  switch (code) {
+    case 'auth/unauthorized-domain':
+      return `Domínio não autorizado no Firebase (${hostname || 'domínio atual'}). Adicione-o em Authentication → Configurações → Domínios autorizados.`;
+    case 'auth/popup-blocked':
+      return 'O navegador bloqueou a janela de login. Permita pop-ups para este site e tente novamente.';
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return 'A janela de login foi fechada antes de concluir.';
+    case 'auth/network-request-failed':
+      return 'Sem conexão com a internet para entrar com a conta Google.';
+    case 'auth/operation-not-allowed':
+      return 'O login com Google não está ativado no Firebase Authentication.';
+    case 'auth/configuration-not-found':
+      return 'Configuração de login não encontrada no Firebase Authentication.';
+    case 'auth/invalid-api-key':
+      return 'Chave da API do Firebase inválida neste deploy.';
+    default:
+      return code
+        ? `Não foi possível entrar com a conta Google (${code}).`
+        : 'Não foi possível entrar com a conta Google.';
+  }
+}
+
 export default function App() {
   const isOnline = useOnlineStatus();
 
@@ -89,8 +126,10 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState(false);
+  const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
 
   const [editorState, setEditorState] = useState<{
     entry: TimeEntry;
@@ -111,8 +150,14 @@ export default function App() {
   entriesRef.current = entries;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const userRef = useRef<User | null>(user);
+  userRef.current = user;
   const settingsDebounceRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const knownRemoteDatesRef = useRef<Set<string>>(new Set());
+  const remoteSettingsExistsRef = useRef<boolean>(false);
+  const uploadingDatesRef = useRef<Set<string>>(new Set());
+  const uploadingSettingsRef = useRef<boolean>(false);
 
   const showToast = useCallback((message: string) => {
     setToastMessage(message);
@@ -146,6 +191,7 @@ export default function App() {
     void testConnection();
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
+      if (nextUser) setAuthError(null);
       setAuthReady(true);
     });
     return unsub;
@@ -190,53 +236,227 @@ export default function App() {
     return 'synced';
   }, [isOnline, user, syncing, syncError, pendingCount]);
 
-  // Full bi-directional sync (upload pending offline changes + pull remote records)
+  // Helper to upload a batch of entries without duplicate in-flight writes
+  const pushEntriesToCloud = useCallback(
+    async (uid: string, list: TimeEntry[]) => {
+      const toPush = list.filter(
+        (item) => isValidDateKey(item.date) && !uploadingDatesRef.current.has(item.date)
+      );
+      if (toPush.length === 0 || !navigator.onLine) return 0;
+
+      for (const item of toPush) uploadingDatesRef.current.add(item.date);
+      setSyncing(true);
+      try {
+        let uploaded = 0;
+        for (const item of toPush) {
+          await upsertRemoteEntry(uid, item, knownRemoteDatesRef.current.has(item.date));
+          knownRemoteDatesRef.current.add(item.date);
+          uploaded += 1;
+          setEntries((prev) => {
+            const current = prev[item.date];
+            if (!current || current.updatedAtMs !== item.updatedAtMs) return prev;
+            return {
+              ...prev,
+              [item.date]: {
+                ...current,
+                pendingSync: false,
+                syncedToUid: uid,
+              },
+            };
+          });
+        }
+        setSyncError(false);
+        setSyncErrorMessage(null);
+        return uploaded;
+      } catch (err) {
+        console.error('Failed to push entries:', err);
+        setSyncError(true);
+        setSyncErrorMessage(formatFirestoreErrorMessage(err));
+        return 0;
+      } finally {
+        for (const item of toPush) uploadingDatesRef.current.delete(item.date);
+        setSyncing(false);
+      }
+    },
+    []
+  );
+
+  // Helper to flush local settings to Firestore immediately
+  const flushSettingsToCloud = useCallback(async (uid: string, nextSettings?: WorkSettings) => {
+    if (settingsDebounceRef.current) {
+      window.clearTimeout(settingsDebounceRef.current);
+      settingsDebounceRef.current = null;
+    }
+    if (!navigator.onLine || uploadingSettingsRef.current) return;
+    uploadingSettingsRef.current = true;
+    const payload = nextSettings ?? settingsRef.current;
+    try {
+      await upsertRemoteSettings(uid, payload, remoteSettingsExistsRef.current);
+      remoteSettingsExistsRef.current = true;
+      saveSettingsOwnerUid(uid);
+      saveSettingsUpdatedAtMs(0);
+      setSettingsPending(false);
+      setSyncError(false);
+      setSyncErrorMessage(null);
+    } catch (err) {
+      console.error('Failed to save settings remotely:', err);
+      setSyncError(true);
+      setSyncErrorMessage(formatFirestoreErrorMessage(err));
+    } finally {
+      uploadingSettingsRef.current = false;
+    }
+  }, []);
+
+  // Reconcile remote entries snapshot with local state (including pre-login records)
+  const reconcileEntriesSnapshot = useCallback(
+    (uid: string, remoteMap: Record<string, TimeEntry>, fromCache: boolean) => {
+      if (!fromCache) {
+        knownRemoteDatesRef.current = new Set(Object.keys(remoteMap));
+      } else {
+        for (const k of Object.keys(remoteMap)) knownRemoteDatesRef.current.add(k);
+      }
+
+      const currentLocal = entriesRef.current;
+      const merged: Record<string, TimeEntry> = { ...remoteMap };
+      const toUpload: TimeEntry[] = [];
+
+      for (const [dateKey, local] of Object.entries(currentLocal)) {
+        const remote = remoteMap[dateKey];
+        const belongsToCurrentOrLocal = !local.syncedToUid || local.syncedToUid === uid;
+
+        if (!remote) {
+          if (local.pendingSync && belongsToCurrentOrLocal) {
+            merged[dateKey] = local;
+            if (!fromCache) toUpload.push(local);
+          } else if (!local.syncedToUid) {
+            // Created before signing in — auto-upload to cloud!
+            merged[dateKey] = local;
+            if (!fromCache) toUpload.push(local);
+          } else if (fromCache && local.syncedToUid === uid) {
+            // Wait for authoritative server snapshot before pruning
+            merged[dateKey] = local;
+          }
+          // Otherwise deleted remotely on another device (or belongs to another account)
+        } else {
+          const localIsNewerPending =
+            local.pendingSync && belongsToCurrentOrLocal && local.updatedAtMs >= remote.updatedAtMs;
+          const localIsNewerPreLogin =
+            !local.syncedToUid && local.updatedAtMs > remote.updatedAtMs;
+
+          if (localIsNewerPending || localIsNewerPreLogin) {
+            merged[dateKey] = local;
+            if (!fromCache) toUpload.push(local);
+          }
+        }
+      }
+
+      const prevKeys = Object.keys(currentLocal);
+      const nextKeys = Object.keys(merged);
+      const hasDiff =
+        prevKeys.length !== nextKeys.length ||
+        nextKeys.some((k) => {
+          const a = currentLocal[k];
+          const b = merged[k];
+          if (!a || !b) return true;
+          return (
+            a.clockIn !== b.clockIn ||
+            a.lunchStart !== b.lunchStart ||
+            a.lunchEnd !== b.lunchEnd ||
+            a.clockOut !== b.clockOut ||
+            a.note !== b.note ||
+            Boolean(a.pendingSync) !== Boolean(b.pendingSync) ||
+            a.syncedToUid !== b.syncedToUid
+          );
+        });
+
+      if (hasDiff) {
+        setEntries(merged);
+      }
+
+      if (!fromCache && navigator.onLine && toUpload.length > 0) {
+        void pushEntriesToCloud(uid, toUpload);
+      }
+    },
+    [pushEntriesToCloud]
+  );
+
+  // Full bi-directional sync (manual button or reconnect refresh)
   const syncWithCloud = useCallback(
     async (uid: string, quiet = false) => {
       if (!navigator.onLine) return;
       setSyncing(true);
       setSyncError(false);
+      setSyncErrorMessage(null);
       try {
-        // 1. Push pending local entries
-        const localMap = { ...entriesRef.current };
-        const pendingEntries = Object.values(localMap).filter((item) => item.pendingSync);
-        for (const item of pendingEntries) {
-          await upsertRemoteEntry(uid, item);
-          localMap[item.date] = { ...item, pendingSync: false };
+        // 1. Pull authoritative remote entries and detect missing/newer local entries
+        const remoteMap = await fetchUserEntries(uid);
+        knownRemoteDatesRef.current = new Set(Object.keys(remoteMap));
+
+        const localMap = entriesRef.current;
+        const toUpload: TimeEntry[] = [];
+        const merged: Record<string, TimeEntry> = { ...remoteMap };
+
+        for (const [dateKey, local] of Object.entries(localMap)) {
+          const remote = remoteMap[dateKey];
+          const belongsToCurrentOrLocal = !local.syncedToUid || local.syncedToUid === uid;
+          if (!remote) {
+            if ((local.pendingSync && belongsToCurrentOrLocal) || !local.syncedToUid) {
+              merged[dateKey] = local;
+              toUpload.push(local);
+            }
+          } else if (
+            (local.pendingSync && belongsToCurrentOrLocal && local.updatedAtMs >= remote.updatedAtMs) ||
+            (!local.syncedToUid && local.updatedAtMs > remote.updatedAtMs)
+          ) {
+            merged[dateKey] = local;
+            toUpload.push(local);
+          }
         }
 
-        // 2. Pull remote entries and merge with local (latest wins)
-        const remoteMap = await fetchUserEntries(uid);
-        const merged: Record<string, TimeEntry> = { ...localMap };
-        for (const [dateKey, remote] of Object.entries(remoteMap)) {
-          const local = merged[dateKey];
-          if (!local || (!local.pendingSync && remote.updatedAtMs >= local.updatedAtMs)) {
-            merged[dateKey] = remote;
-          }
+        for (const item of toUpload) {
+          await upsertRemoteEntry(uid, item, knownRemoteDatesRef.current.has(item.date));
+          knownRemoteDatesRef.current.add(item.date);
+          merged[item.date] = { ...item, pendingSync: false, syncedToUid: uid };
         }
         setEntries(merged);
 
-        // 3. Sync settings
-        if (loadSettingsPendingFlag()) {
-          await upsertRemoteSettings(uid, settingsRef.current);
+        // 2. Sync settings bi-directionally
+        const remoteSettingsSnap = await fetchUserSettings(uid);
+        remoteSettingsExistsRef.current = Boolean(remoteSettingsSnap);
+        const localPending = loadSettingsPendingFlag();
+        const localUpdatedAt = loadSettingsUpdatedAtMs();
+        const localOwner = loadSettingsOwnerUid();
+
+        if (
+          !remoteSettingsSnap ||
+          localPending ||
+          (localOwner === null && localUpdatedAt > remoteSettingsSnap.updatedAtMs)
+        ) {
+          await upsertRemoteSettings(uid, settingsRef.current, Boolean(remoteSettingsSnap));
+          remoteSettingsExistsRef.current = true;
+          saveSettingsOwnerUid(uid);
+          saveSettingsUpdatedAtMs(0);
           setSettingsPending(false);
         } else {
-          const remoteSettings = await fetchUserSettings(uid);
-          if (remoteSettings) {
-            setSettings(remoteSettings);
-          } else {
-            await upsertRemoteSettings(uid, settingsRef.current);
-          }
+          setSettings(remoteSettingsSnap.settings);
+          saveSettingsOwnerUid(uid);
+          saveSettingsUpdatedAtMs(0);
+          setSettingsPending(false);
         }
 
         if (!quiet) {
-          showToast('Dados sincronizados com a nuvem.');
+          showToast(
+            toUpload.length > 0
+              ? `${toUpload.length} registro(s) sincronizado(s) com a nuvem.`
+              : 'Dados sincronizados com a nuvem.'
+          );
         }
       } catch (err) {
         console.error('Sync failed:', err);
         setSyncError(true);
+        setSyncErrorMessage(formatFirestoreErrorMessage(err));
         if (!quiet) {
-          showToast('Não foi possível sincronizar agora. Os dados estão salvos neste dispositivo.');
+          showToast(formatFirestoreErrorMessage(err));
         }
       } finally {
         setSyncing(false);
@@ -245,12 +465,125 @@ export default function App() {
     [showToast]
   );
 
-  // Auto-sync when authenticated and back online
+  // Real-time Firestore listeners (auto-sync across desktop, Windows PWA, and mobile!)
   useEffect(() => {
-    if (authReady && user && isOnline) {
-      void syncWithCloud(user.uid, true);
+    if (!authReady || !user) {
+      knownRemoteDatesRef.current = new Set();
+      remoteSettingsExistsRef.current = false;
+      return;
     }
-  }, [authReady, user, isOnline, syncWithCloud]);
+
+    const uid = user.uid;
+    const unsubEntries = subscribeUserEntries(
+      uid,
+      (remoteMap, fromCache) => {
+        if (!fromCache) {
+          setSyncError(false);
+          setSyncErrorMessage(null);
+        }
+        reconcileEntriesSnapshot(uid, remoteMap, fromCache);
+      },
+      (message) => {
+        setSyncError(true);
+        setSyncErrorMessage(message);
+      }
+    );
+
+    const unsubSettings = subscribeUserSettings(
+      uid,
+      (remoteSnap, fromCache) => {
+        remoteSettingsExistsRef.current = Boolean(remoteSnap);
+        // Never overwrite an active local settings edit waiting to flush
+        if (settingsDebounceRef.current !== null) return;
+
+        const localPending = loadSettingsPendingFlag();
+        const localUpdatedAt = loadSettingsUpdatedAtMs();
+        const localOwner = loadSettingsOwnerUid();
+
+        if (!remoteSnap) {
+          if (!fromCache && navigator.onLine) {
+            void flushSettingsToCloud(uid);
+          }
+          return;
+        }
+
+        const localIsNewerPreLogin =
+          localOwner === null && localUpdatedAt > remoteSnap.updatedAtMs;
+
+        if (!fromCache && navigator.onLine && (localPending || localIsNewerPreLogin)) {
+          void flushSettingsToCloud(uid);
+        } else if (!localPending) {
+          setSettings((prev) => {
+            const next = remoteSnap.settings;
+            const changed = JSON.stringify(prev) !== JSON.stringify(next);
+            return changed ? next : prev;
+          });
+          saveSettingsOwnerUid(uid);
+          saveSettingsUpdatedAtMs(0);
+        }
+      },
+      (message) => {
+        setSyncError(true);
+        setSyncErrorMessage(message);
+      }
+    );
+
+    return () => {
+      unsubEntries();
+      unsubSettings();
+    };
+  }, [authReady, user, reconcileEntriesSnapshot, flushSettingsToCloud]);
+
+  // Flush pending local changes when returning online or focusing the app / leaving tab
+  useEffect(() => {
+    if (!authReady || !user) return;
+    if (isOnline) {
+      const pendingEntries = Object.values(entriesRef.current).filter(
+        (item) => (item.pendingSync && (!item.syncedToUid || item.syncedToUid === user.uid)) || !item.syncedToUid
+      );
+      if (pendingEntries.length > 0) {
+        void pushEntriesToCloud(user.uid, pendingEntries);
+      }
+      if (loadSettingsPendingFlag()) {
+        void flushSettingsToCloud(user.uid);
+      }
+    }
+  }, [authReady, user, isOnline, pushEntriesToCloud, flushSettingsToCloud]);
+
+  useEffect(() => {
+    const flushNow = () => {
+      const activeUser = userRef.current;
+      if (!activeUser || !navigator.onLine) return;
+      if (settingsDebounceRef.current !== null || loadSettingsPendingFlag()) {
+        void flushSettingsToCloud(activeUser.uid);
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushNow();
+      } else if (document.visibilityState === 'visible') {
+        const activeUser = userRef.current;
+        if (!activeUser || !navigator.onLine) return;
+        const pendingEntries = Object.values(entriesRef.current).filter(
+          (item) =>
+            (item.pendingSync && (!item.syncedToUid || item.syncedToUid === activeUser.uid)) ||
+            !item.syncedToUid
+        );
+        if (pendingEntries.length > 0) {
+          void pushEntriesToCloud(activeUser.uid, pendingEntries);
+        }
+        if (loadSettingsPendingFlag()) {
+          void flushSettingsToCloud(activeUser.uid);
+        }
+      }
+    };
+    window.addEventListener('pagehide', flushNow);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flushNow);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [flushSettingsToCloud, pushEntriesToCloud]);
 
   // Scheduled Sound Alarms (12:00 facial punch, return from lunch, clock-out)
   useEffect(() => {
@@ -371,7 +704,8 @@ export default function App() {
         ...entry,
         note: sanitizeNote(entry.note),
         updatedAtMs: Date.now(),
-        pendingSync: Boolean(user && !navigator.onLine),
+        pendingSync: Boolean(user),
+        syncedToUid: user?.uid,
       };
 
       // Optimistic local save first (always works offline)
@@ -379,31 +713,10 @@ export default function App() {
       showToast(feedback);
 
       if (user && navigator.onLine) {
-        try {
-          await upsertRemoteEntry(user.uid, normalized);
-          setEntries((prev) =>
-            prev[normalized.date]
-              ? { ...prev, [normalized.date]: { ...prev[normalized.date], pendingSync: false } }
-              : prev
-          );
-        } catch (err) {
-          console.error('Failed to sync entry:', err);
-          setSyncError(true);
-          setEntries((prev) =>
-            prev[normalized.date]
-              ? { ...prev, [normalized.date]: { ...prev[normalized.date], pendingSync: true } }
-              : prev
-          );
-        }
-      } else if (user) {
-        setEntries((prev) =>
-          prev[normalized.date]
-            ? { ...prev, [normalized.date]: { ...prev[normalized.date], pendingSync: true } }
-            : prev
-        );
+        await pushEntriesToCloud(user.uid, [normalized]);
       }
     },
-    [user, showToast]
+    [user, showToast, pushEntriesToCloud]
   );
 
   const handleOneTapPunch = useCallback(
@@ -432,6 +745,7 @@ export default function App() {
   const handleDeleteEntry = useCallback(
     async (dateKey: string) => {
       setEditorState(null);
+      knownRemoteDatesRef.current.delete(dateKey);
       setEntries((prev) => {
         const next = { ...prev };
         delete next[dateKey];
@@ -441,9 +755,12 @@ export default function App() {
       if (user && navigator.onLine) {
         try {
           await deleteRemoteEntry(user.uid, dateKey);
+          setSyncError(false);
+          setSyncErrorMessage(null);
         } catch (err) {
           console.error('Delete remote failed:', err);
           setSyncError(true);
+          setSyncErrorMessage(formatFirestoreErrorMessage(err));
         }
       }
     },
@@ -452,6 +769,9 @@ export default function App() {
 
   const handleUpdateSettings = useCallback(
     (patch: Partial<WorkSettings>) => {
+      const nowMs = Date.now();
+      saveSettingsUpdatedAtMs(nowMs);
+      saveSettingsOwnerUid(user?.uid ?? null);
       setSettings((prev) => {
         const next = sanitizeSettings({ ...prev, ...patch });
         if (user) {
@@ -460,21 +780,15 @@ export default function App() {
             window.clearTimeout(settingsDebounceRef.current);
           }
           if (navigator.onLine) {
-            settingsDebounceRef.current = window.setTimeout(async () => {
-              try {
-                await upsertRemoteSettings(user.uid, next);
-                setSettingsPending(false);
-              } catch (err) {
-                console.error('Failed to save settings remotely:', err);
-                setSyncError(true);
-              }
-            }, 1000);
+            settingsDebounceRef.current = window.setTimeout(() => {
+              void flushSettingsToCloud(user.uid, next);
+            }, 600);
           }
         }
         return next;
       });
     },
-    [user]
+    [user, flushSettingsToCloud]
   );
 
   const handleTestAlarm = useCallback(async () => {
@@ -493,12 +807,16 @@ export default function App() {
 
   const handleSignIn = useCallback(async () => {
     setAuthBusy(true);
+    setAuthError(null);
     try {
       await signInWithGoogle();
+      setAuthError(null);
       showToast('Conta Google conectada.');
     } catch (err) {
       console.error('Sign in failed:', err);
-      showToast('Não foi possível entrar com a conta Google.');
+      const message = formatGoogleAuthError(err);
+      setAuthError(message);
+      showToast(message);
     } finally {
       setAuthBusy(false);
     }
@@ -507,13 +825,18 @@ export default function App() {
   const handleSignOut = useCallback(async () => {
     setAuthBusy(true);
     try {
+      if (user && navigator.onLine && (settingsDebounceRef.current !== null || loadSettingsPendingFlag())) {
+        await flushSettingsToCloud(user.uid);
+      }
       await signOutUser();
+      setAuthError(null);
       setSyncError(false);
+      setSyncErrorMessage(null);
       showToast('Sessão encerrada. Seus dados continuam salvos localmente.');
     } finally {
       setAuthBusy(false);
     }
-  }, [showToast]);
+  }, [user, flushSettingsToCloud, showToast]);
 
   const handleExportBackup = useCallback(() => {
     const payload = {
@@ -559,6 +882,7 @@ export default function App() {
               note: typeof item.note === 'string' ? sanitizeNote(item.note) : '',
               updatedAtMs: Date.now(),
               pendingSync: Boolean(user),
+              syncedToUid: user?.uid,
             };
           }
           setEntries(nextMap);
@@ -716,7 +1040,9 @@ export default function App() {
               settings={settings}
               user={user}
               authBusy={authBusy}
+              authError={authError}
               syncStatus={syncStatus}
+              syncErrorMessage={syncErrorMessage}
               pendingCount={pendingCount}
               notificationPermission={notificationPermission}
               onUpdateSettings={handleUpdateSettings}

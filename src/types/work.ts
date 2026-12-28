@@ -15,6 +15,7 @@ export interface TimeEntry {
   note: string;
   updatedAtMs: number;
   pendingSync?: boolean;
+  syncedToUid?: string;
 }
 
 export interface WorkSettings {

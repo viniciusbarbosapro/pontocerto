@@ -5,6 +5,8 @@ const ENTRIES_KEY = 'pontocerto_entries_v1';
 const SETTINGS_KEY = 'pontocerto_settings_v1';
 const ALARM_LOG_KEY = 'pontocerto_alarm_log_v1';
 const SETTINGS_PENDING_KEY = 'pontocerto_settings_pending_v1';
+const SETTINGS_UPDATED_AT_KEY = 'pontocerto_settings_updated_at_v1';
+const SETTINGS_OWNER_UID_KEY = 'pontocerto_settings_owner_uid_v1';
 
 export function loadLocalEntries(): Record<string, TimeEntry> {
   if (typeof window === 'undefined') return {};
@@ -24,6 +26,7 @@ export function loadLocalEntries(): Record<string, TimeEntry> {
         note: typeof item.note === 'string' ? sanitizeNote(item.note) : '',
         updatedAtMs: typeof item.updatedAtMs === 'number' ? item.updatedAtMs : Date.now(),
         pendingSync: Boolean(item.pendingSync),
+        syncedToUid: typeof item.syncedToUid === 'string' && item.syncedToUid ? item.syncedToUid : undefined,
       };
     }
     return result;
@@ -72,6 +75,36 @@ export function saveSettingsPendingFlag(pending: boolean): void {
     localStorage.setItem(SETTINGS_PENDING_KEY, '1');
   } else {
     localStorage.removeItem(SETTINGS_PENDING_KEY);
+  }
+}
+
+export function loadSettingsUpdatedAtMs(): number {
+  if (typeof window === 'undefined') return 0;
+  const raw = Number(localStorage.getItem(SETTINGS_UPDATED_AT_KEY));
+  return Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+export function saveSettingsUpdatedAtMs(updatedAtMs: number): void {
+  if (typeof window === 'undefined') return;
+  if (updatedAtMs > 0) {
+    localStorage.setItem(SETTINGS_UPDATED_AT_KEY, String(Math.round(updatedAtMs)));
+  } else {
+    localStorage.removeItem(SETTINGS_UPDATED_AT_KEY);
+  }
+}
+
+export function loadSettingsOwnerUid(): string | null {
+  if (typeof window === 'undefined') return null;
+  const raw = localStorage.getItem(SETTINGS_OWNER_UID_KEY);
+  return raw && raw.length > 0 ? raw : null;
+}
+
+export function saveSettingsOwnerUid(uid: string | null): void {
+  if (typeof window === 'undefined') return;
+  if (uid) {
+    localStorage.setItem(SETTINGS_OWNER_UID_KEY, uid);
+  } else {
+    localStorage.removeItem(SETTINGS_OWNER_UID_KEY);
   }
 }
 
